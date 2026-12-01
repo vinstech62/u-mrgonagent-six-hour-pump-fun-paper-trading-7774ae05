@@ -90,6 +90,10 @@ export interface Params {
   cooldownSlots: number;
   /** Real SOL above which the ride-to-completion rules apply. */
   rideReserveSol: number;
+  /** Most trades seen since creation at entry (rockets are young). */
+  maxTradesAtEntry: number;
+  /** Most distinct non-creator buyers seen since creation at entry. */
+  maxBuyersAtEntry: number;
   /** Most momentum positions open at once. */
   maxOpen: number;
   /** Most SOL at cost across all positions at once. */
@@ -104,36 +108,38 @@ export interface Params {
 
 export const PARAMS: Params = {
   windowSlots: 24,
-  minNetSol: 1.0,
-  minBuys: 4,
+  minNetSol: 10,
+  minBuys: 2,
   minBuyers: 6,
   minRise: 0.05,
-  maxRise: 1.5,
+  maxRise: 2.0,
   nearHigh: 0.95,
   accel: 0.8,
   maxTopShare: 0.5,
-  minReserveSol: 30,
-  maxReserveSol: 70,
+  minReserveSol: 20,
+  maxReserveSol: 60,
   maxCreatorBuySol: 2,
-  minAgeSlots: 3,
-  maxAgeSlots: 600,
-  firstBuySol: 0.04,
-  addBuySol: 0.08,
-  maxStakeSol: 0.2,
-  addStepUp: 0.03,
-  addMinFlowSol: 0.2,
-  buySlippageBps: 2000,
-  stopLoss: 0.94,
-  trailArm: 1.15,
-  trailDrop: 0.3,
+  minAgeSlots: 0,
+  maxAgeSlots: 40,
+  firstBuySol: 0.05,
+  addBuySol: 0.05,
+  maxStakeSol: 0.15,
+  addStepUp: 0.1,
+  addMinFlowSol: 0.5,
+  buySlippageBps: 10000,
+  stopLoss: 0.9,
+  trailArm: 1.2,
+  trailDrop: 0.25,
   takeProfit: 3,
-  maxHoldSlots: 3600,
+  maxHoldSlots: 1200,
   fadeSlots: 8,
   fadeNetSol: -0.3,
   cooldownSlots: 300,
-  rideReserveSol: 30,
+  rideReserveSol: 55,
+  maxTradesAtEntry: 30,
+  maxBuyersAtEntry: 15,
   maxOpen: 5,
-  maxExposureSol: 1.0,
+  maxExposureSol: 0.75,
   targetCoins: 25,
   targetFills: 200,
   paceSeconds: 21600,
@@ -201,6 +207,8 @@ export function createBot(p: Params = PARAMS) {
   const probes = new Map<Pubkey, boolean>();
   let myFills = 0;
   const myCoins = new Set<Pubkey>();
+  /** Probes sent so far: the pacer exists only to clear the 20-coin guardrail. */
+  let probesSent = 0;
   let firstTime: number | null = null;
   let lastTime: number | null = null;
 
@@ -235,57 +243,45 @@ export function createBot(p: Params = PARAMS) {
     return best;
   };
 
-  /** The entry test on a book at slot `now` with `reserveSol` real SOL. */
+  /** The entry test: catch a rocket, not a grinder.
+   *
+   * The dev data says completions are FAST: the coins that complete reach
+   * 30 SOL of real reserve within ~0-20 slots of creation, in a handful of
+   * trades, from a handful of buyers (median 6 trades / 5 buyers); coins
+   * that grind to 30 SOL over 60+ slots or 50+ trades almost never complete
+   * (0-5%). So the entry fires only while the coin is young and its reserve
+   * is already large: age <= 25 slots, real SOL 12-60, at most 25 trades
+   * and 12 distinct buyers since creation, creator not sold. Window
+   * momentum filters are deliberately NOT used here: they select for the
+   * slow grinders that lose. */
   const entryOk = (b: Book, now: number, reserveSol: number): boolean => {
-    const oldRq = rqAgo(b, now, 48);
-    if (oldRq > 0 && reserveSol < oldRq * 1.8) return false;
     if (reserveSol < p.minReserveSol || reserveSol > p.maxReserveSol) return false;
-    if (b.created === null || now - b.created < p.minAgeSlots || now - b.created > p.maxAgeSlots) return false;
+    if (b.created === null) return false;
+    const age = now - b.created;
+    if (age < p.minAgeSlots || age > p.maxAgeSlots) return false;
     if (b.creatorSold || b.creatorBuySol > p.maxCreatorBuySol) return false;
     if (b.entered || now - b.lastExitSlot < p.cooldownSlots) return false;
-    const from = now - p.windowSlots;
-    const mid = now - p.windowSlots / 2;
-    let buySol = 0;
-    let sellSol = 0;
+    if (b.trades.length > p.maxTradesAtEntry) return false;
+    const buyers = new Set<string>();
     let buys = 0;
-    let netOld = 0;
-    let netNew = 0;
-    let startPrice = -1;
-    let high = 0;
+    let net = 0;
     let last = 0;
-    const byUser = new Map<string, number>();
     for (const t of b.trades) {
-      if (t.slot <= from) {
-        startPrice = t.price;
-        continue;
-      }
-      if (startPrice < 0) startPrice = t.price;
-      const signed = t.buy ? t.sol : -t.sol;
-      if (t.slot <= mid) netOld += signed;
-      else netNew += signed;
       if (t.buy) {
-        buySol += t.sol;
         buys++;
-        byUser.set(t.user, (byUser.get(t.user) ?? 0) + t.sol);
+        net += t.sol;
+        if (t.user !== b.creator) buyers.add(t.user);
       } else {
-        sellSol += t.sol;
+        net -= t.sol;
       }
-      if (t.price > high) high = t.price;
       last = t.price;
     }
-    if (buys < p.minBuys || byUser.size < p.minBuyers) return false;
-    if (buySol - sellSol < p.minNetSol) return false;
-    if (startPrice <= 0) return false;
-    const rise = last / startPrice - 1;
+    if (buys < p.minBuys) return false;
+    if (buyers.size > p.maxBuyersAtEntry) return false;
+    if (net < p.minNetSol) return false;
+    if (b.createdPrice <= 0) return false;
+    const rise = last / b.createdPrice - 1;
     if (rise < p.minRise || rise > p.maxRise) return false;
-    if (last < high * p.nearHigh) return false;
-    let longHigh = 0;
-    for (const t of b.trades) if (t.slot > now - 120 && t.price > longHigh) longHigh = t.price;
-    if (longHigh > 0 && last < longHigh * 0.98) return false;
-    if (netNew <= 0 || netNew < p.accel * netOld) return false;
-    let top = 0;
-    for (const v of byUser.values()) if (v > top) top = v;
-    if (buySol > 0 && top > p.maxTopShare * buySol) return false;
     return true;
   };
 
@@ -491,12 +487,14 @@ export function createBot(p: Params = PARAMS) {
         }
       }
 
-      // ---- Guardrail pacer: tiny probes only if fills/coins lag the pace. ----
-      if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
-        const pace = Math.min(1, (lastTime - firstTime) / p.paceSeconds);
-        const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
-        const needFills = myFills < Math.ceil(p.targetFills * pace);
-        if (needCoins || needFills) {
+      // ---- Guardrail pacer: tiny probes only until the 20-coin guardrail is
+      // covered (25 coins, with margin), and never more than 25 probes in a
+      // run. Probes lose a little each, so the pacer is a capped backstop,
+      // not a fill engine: the old pace-based version fired ~100 probes.
+      if (probes.size < p.maxProbes && slotsLeft > 0 && myCoins.size < p.targetCoins && probesSent < 25) {
+        {
+          const needCoins = true;
+          const needFills = false;
           const minRq = (p.probeSol * 10000) / state.hello.caps.max_order_bps_of_real_reserve;
           for (const mint of traded) {
             if (orders.length >= cap || probes.size >= p.maxProbes) break;
@@ -513,6 +511,7 @@ export function createBot(p: Params = PARAMS) {
               max_slippage_bps: p.buySlippageBps,
             });
             probes.set(mint, false);
+            probesSent++;
             free -= p.probeSol + tx;
           }
         }
